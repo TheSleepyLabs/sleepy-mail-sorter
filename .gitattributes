@@ -1,0 +1,7 @@
+# Test files are checked byte for byte (signatures, certificates): never change their line endings.
+tests/fixtures/** -text
+tests/data/** -text
+*.gpg -text
+*.sig -text
+# Shell scripts must keep Unix line endings, even when checked out on Windows.
+*.sh text eol=lf

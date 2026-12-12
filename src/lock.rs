@@ -2,8 +2,7 @@
 //! ends, even after a crash), so a "stale" lock file left behind never blocks anything:
 //! the next run simply takes the lock again.
 
-use crate::paths::open_private;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::path::Path;
@@ -22,7 +21,7 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 pub fn acquire(path: &Path) -> Result<RunLock> {
-    let mut file = open_private(path, false)?;
+    let mut file = open_lock_file(path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -35,11 +34,26 @@ pub fn acquire(path: &Path) -> Result<RunLock> {
         }
         Err(std::fs::TryLockError::Error(e)) => bail!("could not lock {}: {e}", path.display()),
     }
-    // Opened in append mode; clear and write our PID so `Busy` can name it.
+    // We hold the lock now: clear the file and write our PID so `Busy` can name it.
     file.set_len(0)?;
     file.rewind()?;
     write!(file, "{}", std::process::id())?;
     Ok(RunLock { _file: file })
+}
+
+/// Open (create) the lock file for reading and writing, without emptying it (another
+/// run may hold it). Not append mode: on Windows an append-only handle has no plain
+/// write access, and `LockFileEx` refuses such a handle ("Access is denied").
+fn open_lock_file(path: &Path) -> Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .with_context(|| format!("could not open {}", path.display()))
 }
 
 #[cfg(test)]
