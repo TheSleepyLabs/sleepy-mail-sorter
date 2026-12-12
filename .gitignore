@@ -1,0 +1,24 @@
+# Rust build output
+/target/
+
+# Local test state (the fake bridge keeps its work dir outside the repo)
+*.log
+*.pid
+
+# Never commit a saved password or local settings
+secret
+config.toml
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.bak
+*.tmp
+
+# Python test helpers
+__pycache__/

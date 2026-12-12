@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Sleepy Mail Sorter</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#171127"/>
+      <stop offset="1" stop-color="#07050d"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#d9c6ff"/>
+      <stop offset="1" stop-color="#b794ff"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f3ecff"/>
+      <stop offset="1" stop-color="#d8cdee"/>
+    </linearGradient>
+    <mask id="crescent">
+      <rect width="512" height="512" fill="#000"/>
+      <circle cx="318" cy="170" r="96" fill="#fff"/>
+      <circle cx="358" cy="138" r="84" fill="#000"/>
+    </mask>
+  </defs>
+
+  <!-- night-sky tile -->
+  <rect x="16" y="16" width="480" height="480" rx="104" fill="url(#sky)"/>
+  <rect x="16.5" y="16.5" width="479" height="479" rx="103.5" fill="none" stroke="#261c3d" stroke-width="3"/>
+
+  <!-- stars -->
+  <g fill="#f3ecff">
+    <circle cx="104" cy="112" r="5" opacity="0.9"/>
+    <circle cx="176" cy="76" r="3" opacity="0.6"/>
+    <circle cx="420" cy="292" r="4" opacity="0.7"/>
+    <circle cx="86" cy="236" r="3" opacity="0.5"/>
+    <circle cx="214" cy="150" r="2.5" opacity="0.6"/>
+  </g>
+
+  <!-- crescent moon -->
+  <rect width="512" height="512" fill="url(#moon)" mask="url(#crescent)"/>
+
+  <!-- envelope -->
+  <g transform="translate(116 262)">
+    <rect x="0" y="0" width="240" height="160" rx="22" fill="url(#paper)"/>
+    <path d="M14 18 L120 98 L226 18" fill="none" stroke="#8b5cf6" stroke-width="14"
+          stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M16 146 L92 84 M224 146 L148 84" fill="none" stroke="#b7a8d6" stroke-width="8"
+          stroke-linecap="round"/>
+  </g>
+
+  <!-- sort arrow: from the envelope into the folder -->
+  <path d="M376 342 L428 342" stroke="#b794ff" stroke-width="16" stroke-linecap="round"/>
+  <path d="M410 318 L436 342 L410 366" fill="none" stroke="#b794ff" stroke-width="16"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

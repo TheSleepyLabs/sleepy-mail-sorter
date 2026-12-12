@@ -1,0 +1,2 @@
+Sleepy Mail Sorter signature test file.
+This is the exact content that was signed.

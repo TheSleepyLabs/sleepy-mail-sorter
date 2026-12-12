@@ -1,0 +1,45 @@
+[package]
+name = "sleepy-mail-sorter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Sorts your Proton Mail Inbox into your own folders and labels, on your computer, through Proton Mail Bridge."
+license = "MIT"
+authors = ["The Sleepy Labs"]
+repository = "https://github.com/TheSleepyLabs/sleepy-mail-sorter"
+readme = "README.md"
+publish = false
+
+[dependencies]
+imap = { version = "=3.0.0-alpha.15", default-features = false }
+imap-proto = "0.16"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip"] }
+anyhow = "1"
+pgp = "0.22"
+ruzstd = "0.9"
+tar = "0.4"
+keyring = "4.2"
+dialoguer = { version = "0.12", default-features = false, features = ["password"] }
+console = "0.16"
+indicatif = "0.18"
+clap = { version = "4.6", features = ["derive"] }
+mail-parser = "1.0"
+sha2 = "0.11"
+hex = "0.4"
+dirs = "7"
+toml = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+x509-parser = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Sleepy Mail Sorter
+GenericName=Mail Sorter
+Comment=Sort your Proton Mail Inbox into your own folders and labels (by The Sleepy Labs)
+Exec=sleepy-mail-sorter --wait
+Icon=sleepy-mail-sorter
+Terminal=true
+Categories=Network;Email;
+Keywords=proton;mail;email;sort;folders;labels;bridge;sleepylabs;
+Actions=SortNow;Preview;Undo;Setup;
+
+[Desktop Action SortNow]
+Name=Sort Now
+Exec=sleepy-mail-sorter --wait sort
+
+[Desktop Action Preview]
+Name=Preview (change nothing)
+Exec=sleepy-mail-sorter --wait preview
+
+[Desktop Action Undo]
+Name=Undo the Last Run
+Exec=sleepy-mail-sorter --wait undo
+
+[Desktop Action Setup]
+Name=Setup Wizard
+Exec=sleepy-mail-sorter --wait setup
