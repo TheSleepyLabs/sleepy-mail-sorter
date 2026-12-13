@@ -6,6 +6,7 @@
 use super::mailbox::{MailboxInfo, MailboxSet};
 use super::safety::{self, MovePurpose};
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedMail {
@@ -14,6 +15,31 @@ pub struct FetchedMail {
     pub header: Vec<u8>,
     /// First part of the body (up to 8 KB).
     pub text: Vec<u8>,
+}
+
+/// Which emails are in one mailbox, by Message-ID (see `message_id_key`), so many
+/// emails can be looked up with one read instead of one slow header search each.
+#[derive(Debug, Default, Clone)]
+pub struct IdIndex {
+    /// The mailbox's UIDVALIDITY when it was read.
+    pub validity: Option<u32>,
+    /// Emails with a UID from here on haven't been read yet.
+    pub next_uid: u32,
+    /// Message-ID key -> highest UID with it.
+    pub ids: HashMap<String, u32>,
+}
+
+impl IdIndex {
+    pub fn has(&self, message_id: &str) -> bool {
+        self.uid(message_id).is_some()
+    }
+    pub fn uid(&self, message_id: &str) -> Option<u32> {
+        let k = message_id_key(message_id);
+        if k.is_empty() {
+            return None;
+        }
+        self.ids.get(k).copied()
+    }
 }
 
 pub trait MailStore {
@@ -67,26 +93,18 @@ pub fn uid_set(uids: &[u32]) -> String {
 /// Message-IDs compare equal when the part between `<` and `>` is the same (servers may
 /// add or drop the brackets or surrounding spaces).
 pub fn same_message_id(a: &str, b: &str) -> bool {
-    fn core(s: &str) -> &str {
-        let s = s.trim();
-        match (s.find('<'), s.rfind('>')) {
-            (Some(i), Some(j)) if j > i => s[i + 1..j].trim(),
-            _ => s,
-        }
-    }
-    let (a, b) = (core(a), core(b));
+    let (a, b) = (message_id_key(a), message_id_key(b));
     !a.is_empty() && a == b
 }
 
-/// An IMAP quoted string, or None if the value can't be sent safely as one.
-pub fn imap_quote(s: &str) -> Option<String> {
-    if s.is_empty() || !s.is_ascii() || s.chars().any(|c| c.is_ascii_control()) {
-        return None;
+/// The part of a Message-ID that `same_message_id` compares (between `<` and `>`,
+/// trimmed), for use as a set key.
+pub fn message_id_key(s: &str) -> &str {
+    let s = s.trim();
+    match (s.find('<'), s.rfind('>')) {
+        (Some(i), Some(j)) if j > i => s[i + 1..j].trim(),
+        _ => s,
     }
-    Some(format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
 }
 
 pub struct SafeMail<S: MailStore> {
@@ -140,32 +158,58 @@ impl<S: MailStore> SafeMail<S> {
         Ok(v)
     }
 
-    /// UIDs of emails with exactly this Message-ID in the open mailbox (lowest first).
-    /// IMAP's HEADER search matches substrings, so every hit is fetched again and only
-    /// kept if its Message-ID is the same one.
-    pub fn search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>> {
-        let Some(q) = imap_quote(message_id) else {
-            return Ok(Vec::new());
+    /// Read the Message-IDs of every email in the open mailbox.
+    pub fn index_ids(&mut self) -> Result<IdIndex> {
+        let mut idx = IdIndex {
+            validity: self.inner.uid_validity(),
+            next_uid: 1,
+            ids: HashMap::new(),
         };
-        let hits = self.inner.uid_search(&format!("HEADER Message-ID {q}"))?;
-        if hits.is_empty() {
-            return Ok(Vec::new());
+        self.read_ids_from(&mut idx)?;
+        Ok(idx)
+    }
+
+    /// Bring an index of the open mailbox up to date: only emails that arrived since it
+    /// was read are fetched (new mail always gets a higher UID), unless the mailbox was
+    /// renumbered, which means reading it all again. Emails that left the mailbox stay
+    /// in the index: callers that act on a UID check its Message-ID again first.
+    pub fn refresh_index(&mut self, idx: &mut IdIndex) -> Result<()> {
+        if self.inner.uid_validity() != idx.validity {
+            *idx = self.index_ids()?;
+            return Ok(());
         }
-        let mut v: Vec<u32> = self
-            .inner
-            .fetch_ids(&hits)?
-            .into_iter()
-            .filter(|(uid, id)| {
-                hits.contains(uid)
-                    && id
-                        .as_deref()
-                        .is_some_and(|id| same_message_id(id, message_id))
-            })
-            .map(|(uid, _)| uid)
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        Ok(v)
+        self.read_ids_from(idx)
+    }
+
+    fn read_ids_from(&mut self, idx: &mut IdIndex) -> Result<()> {
+        let from = idx.next_uid.max(1);
+        let mut uids = if from == 1 {
+            self.inner.uid_search("ALL")?
+        } else {
+            self.inner.uid_search(&format!("UID {from}:*"))?
+        };
+        // "n:*" also returns the last email when n is past it.
+        uids.retain(|&u| u >= from);
+        uids.sort_unstable();
+        uids.dedup();
+        for chunk in uids.chunks(200) {
+            for (uid, id) in self.fetch_ids(chunk)? {
+                if chunk.binary_search(&uid).is_err() {
+                    continue;
+                }
+                let Some(id) = id else { continue };
+                let k = message_id_key(&id);
+                if k.is_empty() {
+                    continue;
+                }
+                let e = idx.ids.entry(k.to_string()).or_insert(uid);
+                *e = (*e).max(uid);
+            }
+        }
+        if let Some(&last) = uids.last() {
+            idx.next_uid = idx.next_uid.max(last + 1);
+        }
+        Ok(())
     }
 
     pub fn fetch(&mut self, uids: &[u32]) -> Result<Vec<FetchedMail>> {
@@ -175,11 +219,21 @@ impl<S: MailStore> SafeMail<S> {
         self.inner.fetch(uids)
     }
 
+    /// One entry per UID. A server may send an extra, unasked-for FETCH for an email (e.g.
+    /// its flags changed because you read it on your phone) that has no Message-ID in it:
+    /// that never hides the real one.
     pub fn fetch_ids(&mut self, uids: &[u32]) -> Result<Vec<(u32, Option<String>)>> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        self.inner.fetch_ids(uids)
+        let mut by_uid: std::collections::BTreeMap<u32, Option<String>> = Default::default();
+        for (uid, id) in self.inner.fetch_ids(uids)? {
+            let e = by_uid.entry(uid).or_default();
+            if e.is_none() {
+                *e = id;
+            }
+        }
+        Ok(by_uid.into_iter().collect())
     }
 
     fn open_rw(&self) -> Result<&str> {
@@ -276,28 +330,52 @@ mod tests {
     }
 
     #[test]
-    fn message_id_search_needs_an_exact_match() {
+    fn id_index_needs_an_exact_match_and_keeps_the_newest_uid() {
         let mut fake = FakeStore::proton_like();
         fake.add("Labels/Family", "<a@x.example.more>", "a@b.c", "One", "x");
-        let want = fake.add("Labels/Family", "<a@x.example>", "a@b.c", "Two", "x");
+        let first = fake.add("Labels/Family", "<a@x.example>", "a@b.c", "Two", "x");
+        let newest = fake.add("Labels/Family", "a@x.example", "a@b.c", "Three", "x");
+        fake.add("Labels/Family", "<>", "a@b.c", "Empty", "x");
         let mut m = SafeMail::new(fake).unwrap();
         m.list().unwrap();
-        m.select("Labels/Family").unwrap();
-        // The fake's HEADER search matches substrings, like a real IMAP server.
-        assert_eq!(
-            m.search_message_id("<a@x.example").unwrap(),
-            Vec::<u32>::new()
-        );
-        assert_eq!(m.search_message_id("<a@x.example>").unwrap(), vec![want]);
+        m.examine("Labels/Family").unwrap();
+        let idx = m.index_ids().unwrap();
+        assert!(newest > first);
+        assert_eq!(idx.uid("<a@x.example>"), Some(newest));
+        assert_eq!(idx.uid(" a@x.example "), Some(newest));
+        assert!(!idx.has("<a@x.example.mor>"));
+        assert!(!idx.has("<x.example>"));
+        assert!(!idx.has("<>"), "an empty Message-ID never matches");
     }
 
     #[test]
-    fn quoting() {
-        assert_eq!(imap_quote("<a@b>").unwrap(), "\"<a@b>\"");
-        assert_eq!(imap_quote("a\"b\\").unwrap(), "\"a\\\"b\\\\\"");
-        assert!(imap_quote("a\r\nb").is_none());
-        assert!(imap_quote("").is_none());
-        assert!(imap_quote("caf\u{e9}").is_none());
+    fn id_index_refresh_reads_only_new_mail_unless_renumbered() {
+        let mut fake = FakeStore::proton_like();
+        fake.add("Labels/Family", "<a@x>", "a@b.c", "One", "x");
+        let mut m = SafeMail::new(fake).unwrap();
+        m.list().unwrap();
+        m.examine("Labels/Family").unwrap();
+        let mut idx = m.index_ids().unwrap();
+        // Nothing new: "n:*" still answers with the last email; it isn't read twice.
+        m.refresh_index(&mut idx).unwrap();
+        assert_eq!(idx.ids.len(), 1);
+
+        let b = m
+            .inner_mut()
+            .add("Labels/Family", "<b@x>", "a@b.c", "Two", "x");
+        m.examine("Labels/Family").unwrap();
+        m.refresh_index(&mut idx).unwrap();
+        assert_eq!(idx.uid("<b@x>"), Some(b));
+        assert_eq!(idx.next_uid, b + 1);
+
+        // Renumbered (new UIDVALIDITY): read everything again, old UIDs are dropped.
+        m.inner_mut().renumber("Labels/Family", true);
+        m.examine("Labels/Family").unwrap();
+        m.refresh_index(&mut idx).unwrap();
+        let now: Vec<u32> = m.search_all().unwrap();
+        assert_eq!(idx.ids.len(), 2);
+        assert!(idx.ids.values().all(|u| now.contains(u)));
+        assert_eq!(idx.validity, m.uid_validity());
     }
 
     #[test]
@@ -354,9 +432,8 @@ mod tests {
         m.select("INBOX").unwrap();
         m.add_label(&[uid], "Labels/Family").unwrap();
         m.select("Labels/Family").unwrap();
-        let found = m.search_message_id("<m1@x>").unwrap();
-        assert_eq!(found.len(), 1);
-        m.remove_label(&found).unwrap();
+        let found = m.index_ids().unwrap().uid("<m1@x>").unwrap();
+        m.remove_label(&[found]).unwrap();
         assert_eq!(m.inner_mut().count("Labels/Family"), 0);
         assert_eq!(m.inner_mut().count("INBOX"), 1);
     }

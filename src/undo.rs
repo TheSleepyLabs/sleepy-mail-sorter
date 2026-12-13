@@ -3,7 +3,7 @@
 //! in; anything you moved yourself since then is left alone.
 
 use crate::history::{Action, ActionKind, Decided, EndSummary, Run, RunKind, RunLog, Status};
-use crate::imap::store::MailStore;
+use crate::imap::store::{IdIndex, MailStore, same_message_id};
 use crate::train::Account;
 use crate::ui;
 use anyhow::Result;
@@ -36,21 +36,46 @@ pub fn describe(run: &Run) -> String {
     )
 }
 
+/// Read once which emails are in a folder/label (by Message-ID), instead of one slow
+/// header search per email.
+fn index_of<S: MailStore>(acct: &mut Account<S>, mailbox: &str) -> Result<IdIndex> {
+    acct.mail.examine(mailbox)?;
+    acct.mail.index_ids()
+}
+
 /// Find each action's email in its destination: returns (action, uid) pairs, and logs
-/// the ones that can't be found.
+/// the ones that can't be found. The UID from the index is only used if that email
+/// still has the same Message-ID now.
 fn locate<'a, S: MailStore>(
     acct: &mut Account<S>,
     mailbox: &str,
+    index: &mut IdIndex,
     actions: &[&'a Action],
     run_id: &str,
     log: &mut RunLog,
     out: &mut UndoOutcome,
 ) -> Result<Vec<(&'a Action, u32)>> {
     acct.mail.select(mailbox)?;
+    if acct.mail.uid_validity() != index.validity {
+        // Bridge renumbered it since it was read: read it again.
+        *index = acct.mail.index_ids()?;
+    }
+    let candidates: Vec<(&'a Action, Option<u32>)> = actions
+        .iter()
+        .map(|a| (*a, index.uid(&a.message_id)))
+        .collect();
+    let uids: Vec<u32> = candidates.iter().filter_map(|(_, u)| *u).collect();
+    let now: std::collections::HashMap<u32, Option<String>> =
+        acct.mail.fetch_ids(&uids)?.into_iter().collect();
     let mut found = Vec::new();
-    for a in actions {
-        match acct.mail.search_message_id(&a.message_id)?.last() {
-            Some(&uid) => found.push((*a, uid)),
+    for (a, uid) in candidates {
+        let still = uid.filter(|u| {
+            now.get(u)
+                .and_then(|id| id.as_deref())
+                .is_some_and(|id| same_message_id(id, &a.message_id))
+        });
+        match still {
+            Some(uid) => found.push((a, uid)),
             None => {
                 log.set_status(run_id, a.seq, Status::NotFound, None)?;
                 out.not_found += 1;
@@ -81,8 +106,20 @@ pub fn undo_run<S: MailStore>(
 
     // Moves first: emails go back to the Inbox.
     for (folder, actions) in &moves {
+        let mut index = match index_of(acct, folder) {
+            Ok(i) => i,
+            Err(e) => {
+                ui::warn(&format!("Couldn't open {folder}: {e:#}"));
+                for a in actions {
+                    log.set_status(&run.id, a.seq, Status::UndoFailed, Some(e.to_string()))?;
+                }
+                out.failed += actions.len();
+                bar.inc(actions.len() as u64);
+                continue;
+            }
+        };
         for batch in actions.chunks(batch_size.max(1)) {
-            let found = match locate(acct, folder, batch, &run.id, log, &mut out) {
+            let found = match locate(acct, folder, &mut index, batch, &run.id, log, &mut out) {
                 Ok(f) => f,
                 Err(e) => {
                     ui::warn(&format!("Couldn't open {folder}: {e:#}"));
@@ -118,8 +155,20 @@ pub fn undo_run<S: MailStore>(
     // Then labels: remove the label copy (the email itself stays where it is).
     let mut unlabelled: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (label, actions) in &labels {
+        let mut index = match index_of(acct, label) {
+            Ok(i) => i,
+            Err(e) => {
+                ui::warn(&format!("Couldn't open {label}: {e:#}"));
+                for a in actions {
+                    log.set_status(&run.id, a.seq, Status::UndoFailed, Some(e.to_string()))?;
+                }
+                out.failed += actions.len();
+                bar.inc(actions.len() as u64);
+                continue;
+            }
+        };
         for batch in actions.chunks(batch_size.max(1)) {
-            let found = match locate(acct, label, batch, &run.id, log, &mut out) {
+            let found = match locate(acct, label, &mut index, batch, &run.id, log, &mut out) {
                 Ok(f) => f,
                 Err(e) => {
                     ui::warn(&format!("Couldn't open {label}: {e:#}"));
@@ -266,5 +315,121 @@ mod tests {
             acct.mail.inner_mut().where_is("<n2@x>").0,
             vec!["Folders/Work".to_string()]
         );
+    }
+
+    #[test]
+    fn undo_never_trusts_a_stale_uid() {
+        let cfg = Config::default();
+        let mut acct = open_account(fake_with_inbox(), &cfg).unwrap();
+        let model = train(&mut acct, &cfg).unwrap();
+        let dir = temp_dir("undo3");
+        let runs_path = dir.join("runs.jsonl");
+        let mut decided = Decided::default();
+        let opts = PlanOptions {
+            limit: 150,
+            recheck: false,
+            thresholds: Default::default(),
+        };
+        let plan = make_plan(&mut acct, &model, &decided, &opts, &mut LazyAi::off()).unwrap();
+        let mut log = RunLog::start(&runs_path, RunKind::Sort, None, false).unwrap();
+        apply(&mut acct, &plan, 10, Duration::ZERO, &mut log, &mut decided).unwrap();
+        let runs = read_runs(&runs_path).unwrap();
+        let run = last_undoable(&runs).unwrap().clone();
+        let actions: Vec<&Action> = run
+            .undoable()
+            .into_iter()
+            .filter(|a| a.dest == "Folders/Gaming")
+            .collect();
+        assert!(!actions.is_empty());
+
+        let mut index = index_of(&mut acct, "Folders/Gaming").unwrap();
+        // Bridge renumbers the folder after the index was read: every old UID now
+        // points at a different email.
+        acct.mail.inner_mut().renumber("Folders/Gaming", false);
+        let mut ulog = start_log(&runs_path, &run).unwrap();
+        let mut out = UndoOutcome::default();
+        let found = locate(
+            &mut acct,
+            "Folders/Gaming",
+            &mut index,
+            &actions,
+            &run.id,
+            &mut ulog,
+            &mut out,
+        )
+        .unwrap();
+        let now = acct
+            .mail
+            .fetch_ids(&found.iter().map(|(_, u)| *u).collect::<Vec<_>>())
+            .unwrap();
+        for (a, uid) in &found {
+            let id = now
+                .iter()
+                .find(|(u, _)| u == uid)
+                .and_then(|(_, i)| i.clone());
+            assert_eq!(id.as_deref(), Some(a.message_id.as_str()), "wrong email");
+        }
+        assert_eq!(found.len() + out.not_found, actions.len());
+        assert!(
+            out.not_found > 0,
+            "the renumbered email wasn't found at its old UID"
+        );
+    }
+
+    #[test]
+    fn undo_rereads_a_renumbered_folder_and_ignores_noisy_fetches() {
+        let cfg = Config::default();
+        let mut acct = open_account(fake_with_inbox(), &cfg).unwrap();
+        let model = train(&mut acct, &cfg).unwrap();
+        let dir = temp_dir("undo4");
+        let runs_path = dir.join("runs.jsonl");
+        let mut decided = Decided::default();
+        let opts = PlanOptions {
+            limit: 150,
+            recheck: false,
+            thresholds: Default::default(),
+        };
+        let plan = make_plan(&mut acct, &model, &decided, &opts, &mut LazyAi::off()).unwrap();
+        let mut log = RunLog::start(&runs_path, RunKind::Sort, None, false).unwrap();
+        apply(&mut acct, &plan, 10, Duration::ZERO, &mut log, &mut decided).unwrap();
+        let runs = read_runs(&runs_path).unwrap();
+        let run = last_undoable(&runs).unwrap().clone();
+        let actions: Vec<&Action> = run
+            .undoable()
+            .into_iter()
+            .filter(|a| a.dest == "Folders/Gaming")
+            .collect();
+        assert!(!actions.is_empty());
+
+        let mut index = index_of(&mut acct, "Folders/Gaming").unwrap();
+        // Renumbered with a new UIDVALIDITY, and the server sends flags-only FETCHes too.
+        acct.mail.inner_mut().renumber("Folders/Gaming", true);
+        acct.mail.inner_mut().noisy_fetches = true;
+        let mut ulog = start_log(&runs_path, &run).unwrap();
+        let mut out = UndoOutcome::default();
+        let found = locate(
+            &mut acct,
+            "Folders/Gaming",
+            &mut index,
+            &actions,
+            &run.id,
+            &mut ulog,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.not_found, 0, "re-read after the renumbering");
+        assert_eq!(found.len(), actions.len());
+        acct.mail.inner_mut().noisy_fetches = false;
+        let now = acct
+            .mail
+            .fetch_ids(&found.iter().map(|(_, u)| *u).collect::<Vec<_>>())
+            .unwrap();
+        for (a, uid) in &found {
+            let id = now
+                .iter()
+                .find(|(u, _)| u == uid)
+                .and_then(|(_, i)| i.clone());
+            assert_eq!(id.as_deref(), Some(a.message_id.as_str()), "wrong email");
+        }
     }
 }

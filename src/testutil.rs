@@ -46,6 +46,9 @@ pub struct FakeStore {
     /// Make the next N label copies "time out": the server does the copy, but we report
     /// an error (like a lost connection after the command was carried out).
     pub fail_copies_after_doing: u32,
+    /// Answer every Message-ID fetch with an extra flags-only FETCH (no Message-ID) for
+    /// each email, before and after the real one, like a server reporting a flag change.
+    pub noisy_fetches: bool,
 }
 
 impl FakeStore {
@@ -215,15 +218,24 @@ impl FakeStore {
     }
 }
 
-fn parse_uid_set(s: &str) -> Vec<u32> {
+/// A UID set like "1:3,7" or "5:*" ("*" = the highest UID in the mailbox).
+fn parse_uid_set(s: &str, max: Option<u32>) -> Vec<u32> {
+    let num = |t: &str| -> Option<u32> {
+        if t == "*" {
+            max
+        } else {
+            Some(t.parse().unwrap())
+        }
+    };
     let mut out = Vec::new();
     for part in s.split(',') {
         match part.split_once(':') {
             Some((a, b)) => {
-                let (a, b): (u32, u32) = (a.parse().unwrap(), b.parse().unwrap());
-                out.extend(a.min(b)..=a.max(b));
+                if let (Some(a), Some(b)) = (num(a), num(b)) {
+                    out.extend(a.min(b)..=a.max(b));
+                }
             }
-            None => out.push(part.parse().unwrap()),
+            None => out.extend(num(part)),
         }
     }
     out
@@ -288,7 +300,7 @@ impl MailStore for FakeStore {
                 .collect());
         }
         if let Some(set) = query.strip_prefix("UID ") {
-            let set = parse_uid_set(set);
+            let set = parse_uid_set(set, msgs.iter().map(|m| m.uid).max());
             return Ok(msgs
                 .iter()
                 .filter(|m| set.contains(&m.uid))
@@ -311,10 +323,18 @@ impl MailStore for FakeStore {
     }
 
     fn fetch_ids(&mut self, uids: &[u32]) -> Result<Vec<(u32, Option<String>)>> {
+        let noisy = self.noisy_fetches;
         Ok(self
             .copies(uids)?
             .into_iter()
-            .map(|m| (m.uid, m.message_id))
+            .flat_map(|m| {
+                let real = (m.uid, m.message_id);
+                if noisy {
+                    vec![(real.0, None), real.clone(), (real.0, None)]
+                } else {
+                    vec![real]
+                }
+            })
             .collect())
     }
 

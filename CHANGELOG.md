@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+- Sorting a big mailbox was very slow: before adding a label, the app searched the label
+  for each email separately, and Bridge takes about 3 seconds per search on a large
+  mailbox (a 1000-email run took over 40 minutes). It now reads each label's list of
+  emails once per run, and before each batch only fetches what arrived in it since.
+- `undo` had the same problem (one search per email); it now reads each folder and label
+  once, and still checks each email's Message-ID right before putting it back.
+- A label deleted in Proton while a run is starting is now left out with a warning instead
+  of stopping the whole run.
+- Labels an email already has are left out of the plan (Proton shows labelled emails in
+  the Inbox too, so the learner often picked a label that was already there). The preview
+  says how many were left out.
+
 ## [0.1.1] - 2026-12-13
 
 ### Fixed

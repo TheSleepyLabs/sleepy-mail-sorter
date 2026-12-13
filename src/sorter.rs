@@ -13,7 +13,7 @@ use crate::ai::{AiInput, Classifier};
 use crate::decide::{self, Pick, Thresholds, Verdict};
 use crate::history::{ActionKind, Decided, EndSummary, RunLog, Status, Suggestion};
 use crate::imap::mailbox::Dest;
-use crate::imap::store::{MailStore, same_message_id};
+use crate::imap::store::{IdIndex, MailStore, same_message_id};
 use crate::learner::Model;
 use crate::train::{Account, FETCH_CHUNK};
 use crate::ui;
@@ -42,6 +42,11 @@ pub struct Plan {
     pub inbox_uidvalidity: Option<u32>,
     pub skipped_decided: usize,
     pub skipped_no_id: usize,
+    /// Labels the learner or AI picked that the email already had (left out of the plan).
+    pub labels_already: usize,
+    /// What was in each label the plan adds, when the plan was made (apply only reads
+    /// what arrived since).
+    pub label_index: HashMap<String, IdIndex>,
     pub ai_asked: usize,
     pub ai_note: Option<String>,
 }
@@ -203,6 +208,65 @@ pub struct PlanOptions {
     pub thresholds: Thresholds,
 }
 
+/// The distinct label mailboxes these items would add.
+fn labels_used<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<String> {
+    let mut v: Vec<String> = items
+        .flat_map(|i| i.verdict.labels.iter().map(|p| p.dest.real.clone()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Make sure `have` knows what is in each of these labels right now: a label read before
+/// only has its new emails fetched. Leaves a label mailbox open read-only. Returns the
+/// labels that couldn't be read (they are not added this time).
+fn refresh_labels<S: MailStore>(
+    acct: &mut Account<S>,
+    have: &mut HashMap<String, IdIndex>,
+    labels: &[String],
+) -> HashSet<String> {
+    let mut failed = HashSet::new();
+    for label in labels {
+        if let Err(e) = refresh_label(acct, have, label) {
+            ui::warn(&format!(
+                "Couldn't read the label {label}, so it isn't added now: {e:#}"
+            ));
+            failed.insert(label.clone());
+        }
+    }
+    failed
+}
+
+fn refresh_label<S: MailStore>(
+    acct: &mut Account<S>,
+    have: &mut HashMap<String, IdIndex>,
+    label: &str,
+) -> Result<()> {
+    let count = acct.mail.examine(label)?;
+    match have.get_mut(label) {
+        // Emptied since: nothing new to read (and no search for UIDs that aren't there).
+        Some(idx) if count == 0 => {
+            if acct.mail.uid_validity() != idx.validity {
+                *idx = IdIndex {
+                    validity: acct.mail.uid_validity(),
+                    ..IdIndex::default()
+                };
+            }
+        }
+        Some(idx) => acct.mail.refresh_index(idx)?,
+        None => {
+            let idx = acct.mail.index_ids()?;
+            have.insert(label.to_string(), idx);
+        }
+    }
+    Ok(())
+}
+
+fn has_label(have: &HashMap<String, IdIndex>, label: &str, message_id: &str) -> bool {
+    have.get(label).is_some_and(|idx| idx.has(message_id))
+}
+
 /// Look at the newest Inbox emails (read-only) and decide about each.
 pub fn make_plan<S: MailStore>(
     acct: &mut Account<S>,
@@ -327,6 +391,42 @@ pub fn make_plan<S: MailStore>(
     }
     bar.finish_and_clear();
     plan.ai_note = ai.note.clone();
+
+    // Proton shows labelled mail in the Inbox too, so the learner often "suggests" a
+    // label the email already has. Leave those out: they change nothing.
+    for label in labels_used(plan.items.iter()) {
+        let idx = acct
+            .mail
+            .examine(&label)
+            .and_then(|_| acct.mail.index_ids());
+        match idx {
+            Ok(idx) => {
+                plan.label_index.insert(label, idx);
+            }
+            Err(e) => {
+                // E.g. deleted in Proton since we connected: don't add it this run.
+                ui::warn(&format!(
+                    "Couldn't read the label {label}, so it's left out: {e:#}"
+                ));
+                for i in &mut plan.items {
+                    i.verdict.labels.retain(|p| p.dest.real != label);
+                }
+            }
+        }
+    }
+    let have = plan.label_index.clone();
+    for i in &mut plan.items {
+        let before = i.verdict.labels.len();
+        let id = i.message_id.clone();
+        i.verdict
+            .labels
+            .retain(|p| !has_label(&have, &p.dest.real, &id));
+        plan.labels_already += before - i.verdict.labels.len();
+    }
+    ui::debug(&format!(
+        "{} label(s) left out: the email already has them",
+        plan.labels_already
+    ));
     Ok(plan)
 }
 
@@ -460,6 +560,12 @@ pub fn show_plan(plan: &Plan) {
             plan.ai_asked
         ));
     }
+    if plan.labels_already > 0 {
+        ui::info(&format!(
+            "{} label(s) left out because the email already has them.",
+            plan.labels_already
+        ));
+    }
     if let Some(n) = &plan.ai_note {
         ui::warn(&format!("Note: {n}. The learner worked alone."));
     }
@@ -526,31 +632,17 @@ pub fn apply<S: MailStore>(
         .iter()
         .filter(|i| i.verdict.changes_anything())
         .collect();
+    // Never add a label the email already has: undo would then remove YOUR label. The
+    // plan read the labels; before each batch only what arrived since is read again, in
+    // case you labelled something by hand meanwhile.
+    let mut have = plan.label_index.clone();
     let bar = ui::progress_bar(todo.len() as u64, "Sorting");
 
     for (n, batch) in todo.chunks(batch_size.max(1)).enumerate() {
         if n > 0 {
             std::thread::sleep(pause);
         }
-        // Never add a label the email already has: undo would then remove YOUR label.
-        let mut already: HashSet<(String, String)> = HashSet::new();
-        let mut label_names: Vec<&Dest> = batch
-            .iter()
-            .flat_map(|i| i.verdict.labels.iter().map(|p| &p.dest))
-            .collect();
-        label_names.sort_by(|a, b| a.real.cmp(&b.real));
-        label_names.dedup_by(|a, b| a.real == b.real);
-        for l in label_names {
-            acct.mail.examine(&l.real)?;
-            for i in batch
-                .iter()
-                .filter(|i| i.verdict.labels.iter().any(|p| p.dest.real == l.real))
-            {
-                if !acct.mail.search_message_id(&i.message_id)?.is_empty() {
-                    already.insert((l.real.clone(), i.message_id.clone()));
-                }
-            }
-        }
+        let unreadable = refresh_labels(acct, &mut have, &labels_used(batch.iter().copied()));
 
         acct.mail.select(&inbox)?;
         if plan.inbox_uidvalidity.is_some() && acct.mail.uid_validity() != plan.inbox_uidvalidity {
@@ -573,7 +665,11 @@ pub fn apply<S: MailStore>(
         let mut label_groups: Groups<'_> = BTreeMap::new();
         for i in &live {
             for p in &i.verdict.labels {
-                if already.contains(&(p.dest.real.clone(), i.message_id.clone())) {
+                if has_label(&have, &p.dest.real, &i.message_id) {
+                    continue;
+                }
+                if unreadable.contains(&p.dest.real) {
+                    out.failed += 1;
                     continue;
                 }
                 label_groups
@@ -1054,6 +1150,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn plan_leaves_out_labels_the_email_has_and_apply_rechecks() {
+        let cfg = Config::default();
+        let mut acct = open_account(fake_with_inbox(), &cfg).unwrap();
+        let model = train(&mut acct, &cfg).unwrap();
+        let plan = make_plan(
+            &mut acct,
+            &model,
+            &Decided::default(),
+            &opts(),
+            &mut LazyAi::off(),
+        )
+        .unwrap();
+        assert_eq!(plan.labels_already, 0);
+        let labelled: Vec<(String, String)> = plan
+            .items
+            .iter()
+            .flat_map(|i| {
+                i.verdict
+                    .labels
+                    .iter()
+                    .map(|p| (p.dest.real.clone(), i.message_id.clone()))
+            })
+            .collect();
+        assert!(!labelled.is_empty(), "the fake inbox should get a label");
+        // The user adds every planned label by hand before the plan is carried out
+        // (Message-ID written without the angle brackets: still the same email).
+        for (label, id) in &labelled {
+            let bare = id.trim_matches(|c| c == '<' || c == '>');
+            acct.mail
+                .inner_mut()
+                .add(label, bare, "x@y.example", "s", "b");
+        }
+        let before: Vec<usize> = labelled
+            .iter()
+            .map(|(l, _)| acct.mail.inner_mut().count(l))
+            .collect();
+        let dir = temp_dir("apply-recheck");
+        let mut log = RunLog::start(&dir.join("runs.jsonl"), RunKind::Sort, None, false).unwrap();
+        let out = apply(
+            &mut acct,
+            &plan,
+            10,
+            Duration::ZERO,
+            &mut log,
+            &mut Decided::default(),
+        )
+        .unwrap();
+        assert_eq!(out.labelled, 0, "every label was there by apply time");
+        for ((label, _), n) in labelled.iter().zip(before) {
+            assert_eq!(
+                acct.mail.inner_mut().count(label),
+                n,
+                "no second copy in {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_that_vanished_is_left_out_not_fatal() {
+        let cfg = Config::default();
+        let mut acct = open_account(fake_with_inbox(), &cfg).unwrap();
+        let model = train(&mut acct, &cfg).unwrap();
+        let full = make_plan(
+            &mut acct,
+            &model,
+            &Decided::default(),
+            &opts(),
+            &mut LazyAi::off(),
+        )
+        .unwrap();
+        let gone = labels_used(full.items.iter());
+        assert!(!gone.is_empty());
+        // Deleted in Proton after we connected.
+        for l in &gone {
+            acct.mail.inner_mut().boxes.remove(l);
+        }
+        let plan = make_plan(
+            &mut acct,
+            &model,
+            &Decided::default(),
+            &opts(),
+            &mut LazyAi::off(),
+        )
+        .unwrap();
+        assert!(plan.items.iter().all(|i| i.verdict.labels.is_empty()));
+        assert_eq!(plan.to_move(), full.to_move(), "folder moves still planned");
+    }
+
+    #[test]
     fn existing_label_is_not_added_again_and_failures_are_logged() {
         let cfg = Config::default();
         let mut fake = fake_with_inbox();
@@ -1076,6 +1261,7 @@ pub(crate) mod tests {
             &mut LazyAi::off(),
         )
         .unwrap();
+        assert_eq!(plan.labels_already, 1, "n1 already had Receipts");
         let dir = temp_dir("apply2");
         let mut log = RunLog::start(&dir.join("runs.jsonl"), RunKind::Sort, None, false).unwrap();
         let mut decided = Decided::default();
