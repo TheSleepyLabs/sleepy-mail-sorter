@@ -17,8 +17,9 @@ use anyhow::Result;
 const STEPS: usize = 6;
 
 /// Report a failed step and carry on with the next one (the wizard never just dies
-/// half-way; the user can re-run a single step as a command).
-fn soft(step: &str, r: Result<()>) -> Result<()> {
+/// half-way; the user can re-run a single step as a command). Failed steps are
+/// remembered in `failed`, so the wizard doesn't end with "All set" when it isn't.
+fn soft(failed: &mut Vec<&'static str>, step: &'static str, r: Result<()>) -> Result<()> {
     match r {
         Ok(()) => Ok(()),
         Err(e) if e.downcast_ref::<ui::NeedsInput>().is_some() => Err(e),
@@ -27,6 +28,7 @@ fn soft(step: &str, r: Result<()>) -> Result<()> {
             ui::info(
                 "You can try this step again later on its own (see `sleepy-mail-sorter --help`).",
             );
+            failed.push(step);
             Ok(())
         }
     }
@@ -52,13 +54,14 @@ pub fn run(paths: &Paths) -> Result<()> {
         "Six short steps. You can skip any of them and run `sleepy-mail-sorter setup` again later.",
     );
 
-    soft("Installing Bridge", step_bridge(paths))?;
-    soft("Connecting", step_connect(paths))?;
+    let mut failed = Vec::new();
+    soft(&mut failed, "Installing Bridge", step_bridge(paths))?;
+    soft(&mut failed, "Connecting", step_connect(paths))?;
     if Config::load(paths)?.is_some_and(|c| c.is_connected()) {
-        soft("Choosing folders", step_choose(paths))?;
-        soft("The local AI", step_ai(paths))?;
-        soft("Learning", step_learn(paths))?;
-        soft("Automatic sorting", step_schedule(paths))?;
+        soft(&mut failed, "Choosing folders", step_choose(paths))?;
+        soft(&mut failed, "The local AI", step_ai(paths))?;
+        soft(&mut failed, "Learning", step_learn(paths))?;
+        soft(&mut failed, "Automatic sorting", step_schedule(paths))?;
     } else {
         ui::blank();
         ui::warn("I'm not connected to your mail, so the other steps have to wait.");
@@ -67,7 +70,20 @@ pub fn run(paths: &Paths) -> Result<()> {
     }
     ui::blank();
     ui::rule();
-    ui::ok("All set.");
+    if failed.is_empty() {
+        ui::ok("All set.");
+    } else {
+        ui::warn(&format!(
+            "Not quite done: {} didn't work (the reason is shown above).",
+            failed.join(", ")
+        ));
+    }
+    if !session::load_config(paths)?.sorting.first_run_confirmed {
+        ui::info(
+            "Nothing has been sorted yet. Run `sleepy-mail-sorter sort`, check the plan and say yes; \
+             until then automatic runs change nothing.",
+        );
+    }
     for (cmd, what) in [
         ("sleepy-mail-sorter sort", "sort the Inbox now"),
         ("sleepy-mail-sorter undo", "put the last run back"),

@@ -30,7 +30,7 @@ pub trait MailStore {
     fn uid_search(&mut self, query: &str) -> Result<Vec<u32>>;
     /// Headers + first 8 KB of the body, with BODY.PEEK (never marks anything read).
     fn fetch(&mut self, uids: &[u32]) -> Result<Vec<FetchedMail>>;
-    /// Just the Message-ID of each email (from the small ENVELOPE), to skip emails we
+    /// Just the Message-ID of each email (its raw header line), to skip emails we
     /// already decided about without downloading them again.
     fn fetch_ids(&mut self, uids: &[u32]) -> Result<Vec<(u32, Option<String>)>>;
     fn raw_uid_move(&mut self, uids: &[u32], dest: &str) -> Result<()>;
@@ -65,7 +65,7 @@ pub fn uid_set(uids: &[u32]) -> String {
 }
 
 /// Message-IDs compare equal when the part between `<` and `>` is the same (servers may
-/// add or drop the brackets or surrounding spaces in ENVELOPE).
+/// add or drop the brackets or surrounding spaces).
 pub fn same_message_id(a: &str, b: &str) -> bool {
     fn core(s: &str) -> &str {
         let s = s.trim();

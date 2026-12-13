@@ -311,7 +311,8 @@ impl MailStore for ImapConn {
         ));
         let fetches = self
             .session
-            .uid_fetch(&set, "(UID BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.8192>)")?;
+            .uid_fetch(&set, "(UID BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.8192>)")
+            .with_context(|| format!("reading emails {set} from Bridge failed"))?;
         Ok(fetches
             .iter()
             .filter_map(|f| {
@@ -325,20 +326,20 @@ impl MailStore for ImapConn {
     }
 
     fn fetch_ids(&mut self, uids: &[u32]) -> Result<Vec<(u32, Option<String>)>> {
+        // Ask for the raw Message-ID header line, not ENVELOPE. Bridge puts sender names
+        // with non-ASCII characters (a curly apostrophe, accents, emoji) into ENVELOPE as
+        // raw UTF-8 inside quoted strings, which the strict IMAP parser rejects, and that
+        // ended the whole run. A header section always comes back as a literal, which may
+        // hold any bytes.
         let set = uid_set(uids);
-        ui::debug(&format!("C: UID FETCH {set} (UID ENVELOPE)"));
-        let fetches = self.session.uid_fetch(&set, "(UID ENVELOPE)")?;
-        Ok(fetches
-            .iter()
-            .filter_map(|f| {
-                let id = f
-                    .envelope()
-                    .and_then(|e| e.message_id.as_ref())
-                    .map(|m| String::from_utf8_lossy(m).trim().to_string())
-                    .filter(|m| !m.is_empty());
-                Some((f.uid?, id))
-            })
-            .collect())
+        ui::debug(&format!("C: UID FETCH {set} {FETCH_IDS_QUERY}"));
+        let fetches = self
+            .session
+            .uid_fetch(&set, FETCH_IDS_QUERY)
+            .with_context(|| {
+                format!("reading the Message-IDs of emails {set} from Bridge failed")
+            })?;
+        Ok(ids_from_fetches(&fetches))
     }
 
     fn raw_uid_move(&mut self, uids: &[u32], dest: &str) -> Result<()> {
@@ -379,6 +380,23 @@ impl MailStore for ImapConn {
     }
 }
 
+/// What `fetch_ids` asks for: only the Message-ID header line, never marking mail read.
+const FETCH_IDS_QUERY: &str = "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+
+/// (UID, Message-ID) for each email in a `FETCH_IDS_QUERY` reply.
+fn ids_from_fetches(fetches: &imap::types::Fetches) -> Vec<(u32, Option<String>)> {
+    fetches
+        .iter()
+        .filter_map(|f| {
+            let id = f
+                .header()
+                .and_then(|h| crate::mail::raw_header(h, "Message-ID"))
+                .filter(|m| !m.is_empty());
+            Some((f.uid?, id))
+        })
+        .collect()
+}
+
 /// IMAP quoted string for a mailbox name (RFC 3501 `quoted`): escape `\` and `"`,
 /// refuse line breaks so a name can never end the command early.
 fn quote_mailbox(name: &str) -> Result<String> {
@@ -394,6 +412,57 @@ fn quote_mailbox(name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scripted IMAP server: replies with fixed bytes, swallows what the client sends.
+    #[derive(Debug)]
+    struct Scripted(std::io::Cursor<Vec<u8>>);
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Scripted {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scripted_session(fetch_reply: &[u8]) -> imap::Session<Scripted> {
+        let mut script = b"a1 OK logged in\r\n".to_vec();
+        script.extend_from_slice(fetch_reply);
+        imap::Client::new(Scripted(std::io::Cursor::new(script)))
+            .login("u", "p")
+            .map_err(|(e, _)| e)
+            .unwrap()
+    }
+
+    // Real Proton Mail Bridge 3.27.2 output (13 Dec 2026): a sender name with a curly
+    // apostrophe is sent as raw UTF-8 inside an ENVELOPE quoted string. The address and
+    // Message-ID here are made up.
+    const BRIDGE_ENVELOPE: &[u8] = "* 7 FETCH (UID 7 ENVELOPE (\"Sun, 28 Sep 2025 23:02:31 +0000\" \"Deal\" ((\"Shop\u{2019}s\" NIL \"news\" \"shop.example\")) ((\"Shop\u{2019}s\" NIL \"news\" \"shop.example\")) ((NIL NIL \"news\" \"shop.example\")) ((NIL NIL \"me\" \"example.com\")) NIL NIL NIL \"<a1@shop.example>\"))\r\na2 OK done\r\n".as_bytes();
+
+    // The same email asked for the way `fetch_ids` asks now (Bridge's exact layout).
+    const BRIDGE_HEADER_FIELDS: &[u8] = b"* 7 FETCH (UID 7 BODY[HEADER.FIELDS (MESSAGE-ID)] {33}\r\nMessage-Id: <a1@shop.example>\r\n\r\n)\r\n* 8 FETCH (UID 9 BODY[HEADER.FIELDS (MESSAGE-ID)] {2}\r\n\r\n)\r\na2 OK done\r\n";
+
+    #[test]
+    fn bridge_envelope_with_utf8_name_is_unreadable() {
+        // Why fetch_ids no longer uses ENVELOPE: the strict parser refuses this reply.
+        let mut s = scripted_session(BRIDGE_ENVELOPE);
+        assert!(s.uid_fetch("7", "(UID ENVELOPE)").is_err());
+    }
+
+    #[test]
+    fn message_ids_come_from_the_header_literal() {
+        let mut s = scripted_session(BRIDGE_HEADER_FIELDS);
+        let fetches = s.uid_fetch("7:9", FETCH_IDS_QUERY).unwrap();
+        assert_eq!(
+            ids_from_fetches(&fetches),
+            vec![(7, Some("<a1@shop.example>".to_string())), (9, None)]
+        );
+    }
 
     #[test]
     fn mailbox_names_are_quoted() {

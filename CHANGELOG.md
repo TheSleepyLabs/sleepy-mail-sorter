@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.1] - 2026-12-13
+
+### Fixed
+- Sorting stopped with "Bye Response: no explanation given" on real Proton Mail Bridge
+  mailboxes. Bridge sends sender names with non-ASCII characters (a curly apostrophe,
+  accents, emoji) as raw UTF-8 inside ENVELOPE, which the IMAP parser rejects. Message-IDs
+  are now read from the raw header line instead, which always arrives in a form any
+  characters can travel in. Checked read-only against a real Bridge Inbox of about 35,000 emails.
+- The setup wizard no longer ends with "All set." when a step failed: it names the steps
+  that didn't work and says when nothing has been sorted yet.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
